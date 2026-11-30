@@ -55,10 +55,10 @@ jobs:
             exit 0
           fi
 
-          # 2. Замеряем скорость только живым (10 потоков, по 5 MB)
+          # 2. Замеряем скорость только живым (10 потоков, по 10 MB)
           # При желании можно добавить: --speedtest-url https://cachefly.cachefly.net/10mb.test
           set +e
-          xray-knife http -f alive.txt --threads 10 --speedtest --amount 5 -x csv -o results.csv
+          xray-knife http -f alive.txt --threads 10 --speedtest --amount 10 -x csv -o results.csv
           code=$?
           set -e
           if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then

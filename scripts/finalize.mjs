@@ -1,7 +1,16 @@
 // scripts/finalize.mjs
 import fs from "node:fs";
 
-const MIN_DOWNLOAD_MBPS = 3; // поставьте 0, если хотите только сортировать, не удаляя медленные
+const MIN_KEEP = 20;      // при <= 20 живых порога нет; при >= 20 остаётся не меньше этого числа лучших
+const MAX_THRESHOLD = 80; // 80 Mbps (= 10 MB/s) при >= 100 живых
+const FULL_AT = 100;      // число живых, на котором порог выходит на максимум
+
+function getMinMbps(aliveCount) {
+   if (aliveCount <= MIN_KEEP) return 0;
+   const ratio = Math.min(1, (aliveCount - MIN_KEEP) / (FULL_AT - MIN_KEEP));
+   return Math.round(ratio * MAX_THRESHOLD);
+}
+
 function parseCsv(text) {
    const rows = [];
    let row = [];
@@ -61,22 +70,38 @@ function codeToFlag(code) {
    );
 }
 
+function isLteRelay(line) {
+   if (line.startsWith("vmess://")) {
+      try {
+         const raw = line.slice(8).split("#")[0].trim();
+         const pad = raw + "=".repeat((4 - (raw.length % 4)) % 4);
+         const obj = JSON.parse(
+            Buffer.from(pad.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"),
+         );
+         return /LTE|5G|Все операторы/i.test(String(obj.ps || ""));
+      } catch {
+         return false;
+      }
+   }
+   const idx = line.indexOf("#");
+   if (idx === -1) return false;
+   let frag = line.slice(idx + 1);
+   try {
+      frag = decodeURIComponent(frag);
+   } catch {}
+   return /LTE|5G|Все операторы/i.test(frag);
+}
+
 function setRemark(line, newName) {
    if (line.startsWith("vmess://")) {
       try {
          const raw = line.slice(8).split("#")[0].trim();
          const pad = raw + "=".repeat((4 - (raw.length % 4)) % 4);
          const obj = JSON.parse(
-            Buffer.from(
-               pad.replace(/-/g, "+").replace(/_/g, "/"),
-               "base64",
-            ).toString("utf8"),
+            Buffer.from(pad.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"),
          );
          obj.ps = newName;
-         return (
-            "vmess://" +
-            Buffer.from(JSON.stringify(obj), "utf8").toString("base64")
-         );
+         return "vmess://" + Buffer.from(JSON.stringify(obj), "utf8").toString("base64");
       } catch {
          return line;
       }
@@ -88,22 +113,17 @@ function setRemark(line, newName) {
 
 async function lookupExitIps(ips) {
    const map = new Map();
-   const unique = [
-      ...new Set(ips.filter((x) => x && x.toLowerCase() !== "null")),
-   ];
+   const unique = [...new Set(ips.filter((x) => x && x.toLowerCase() !== "null"))];
    for (let i = 0; i < unique.length; i += 100) {
       try {
          const ctrl = new AbortController();
          const tid = setTimeout(() => ctrl.abort(), 5000);
-         const r = await fetch(
-            "http://ip-api.com/batch?fields=status,query,countryCode",
-            {
-               method: "POST",
-               headers: { "Content-Type": "application/json" },
-               body: JSON.stringify(unique.slice(i, i + 100)),
-               signal: ctrl.signal,
-            },
-         );
+         const r = await fetch("http://ip-api.com/batch?fields=status,query,countryCode", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(unique.slice(i, i + 100)),
+            signal: ctrl.signal,
+         });
          clearTimeout(tid);
          if (r.ok) {
             for (const item of await r.json()) {
@@ -130,7 +150,6 @@ async function main() {
       (r) => r.link && r.status?.toLowerCase() === "passed",
    );
 
-   // Если location пустая/null — добираем по реальному выходному IP из отчёта
    const missingLocIps = passed
       .filter((r) => !/^[A-Z]{2}$/i.test(r.location || ""))
       .map((r) => r.ip);
@@ -138,54 +157,40 @@ async function main() {
       ? await lookupExitIps(missingLocIps)
       : new Map();
 
-   const out = [];
+   const valid = [];
    let droppedExitRu = 0;
 
-   // Сортируем от меньшей задержки к большей
-   // Сортируем от самой высокой скорости download к низкой, при равенстве — по меньшему delay
-   passed.sort((a, b) => {
-      const sa = Number(a.download) || 0;
-      const sb = Number(b.download) || 0;
-      if (sb !== sa) return sb - sa;
-      return (Number(a.delay) || 99999) - (Number(b.delay) || 99999);
+   for (const r of passed) {
+      const cc = /^[A-Z]{2}$/i.test(r.location || "")
+         ? r.location.toUpperCase()
+         : fallbackMap.get(r.ip) || "";
+
+      if (cc === "RU") {
+         droppedExitRu++;
+         continue;
+      }
+
+      valid.push({
+         link: r.link,
+         dl: Number(r.download) || 0,
+         delay: Number(r.delay) || 99999,
+         flag: codeToFlag(cc) || "🌐",
+      });
+   }
+
+   // Сортируем от самых быстрых к медленным
+   valid.sort((a, b) => b.dl - a.dl || a.delay - b.delay);
+
+   const minMbps = getMinMbps(valid.length);
+   let kept = valid.filter((x) => x.dl >= minMbps);
+   if (kept.length < MIN_KEEP && valid.length > kept.length) {
+      kept = valid.slice(0, Math.min(MIN_KEEP, valid.length));
+   }
+
+   const out = kept.map((x) => {
+      const label = isLteRelay(x.link) ? `s${x.flag} LTE` : `s${x.flag}`;
+      return setRemark(x.link, label);
    });
-
-
-   for (const r of passed) {
-      const dl = Number(r.download) || 0;
-      if (dl < MIN_DOWNLOAD_MBPS) {
-         continue;
-      }
-
-      const cc = /^[A-Z]{2}$/i.test(r.location || "")
-         ? r.location.toUpperCase()
-         : fallbackMap.get(r.ip) || "";
-
-      if (cc === "RU") {
-         droppedExitRu++;
-         continue;
-      }
-
-      const flag = codeToFlag(cc) || "🌐";
-      // Если захотите видеть скорость прямо в названии, например "s🇵🇱 31M":
-      // out.push(setRemark(r.link, `s${flag} ${Math.round(dl)}M`));
-      out.push(setRemark(r.link, `s${flag}`));
-   }
-
-   for (const r of passed) {
-      const cc = /^[A-Z]{2}$/i.test(r.location || "")
-         ? r.location.toUpperCase()
-         : fallbackMap.get(r.ip) || "";
-
-      // Отсеиваем, если выходной IP оказался в RU
-      if (cc === "RU") {
-         droppedExitRu++;
-         continue;
-      }
-
-      const flag = codeToFlag(cc) || "🌐";
-      out.push(setRemark(r.link, `s${flag}`));
-   }
 
    const unique = [...new Set(out)];
    const plain = unique.join("\n") + (unique.length ? "\n" : "");
@@ -197,7 +202,7 @@ async function main() {
    );
 
    console.log(
-      `Прошли тест: ${passed.length}, отсеяно RU (выход): ${droppedExitRu}, итого: ${unique.length}`,
+      `Живых (не-RU): ${valid.length}, порог: ${minMbps} Mbps, отсеяно RU (выход): ${droppedExitRu}, итого в подписке: ${unique.length}`,
    );
 }
 
