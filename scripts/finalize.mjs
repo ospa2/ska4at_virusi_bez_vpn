@@ -1,9 +1,9 @@
 // scripts/finalize.mjs
 import fs from "node:fs";
 
-const MIN_KEEP = 20;      // при <= 20 живых порога нет; при >= 20 остаётся не меньше этого числа лучших
-const MAX_THRESHOLD = 80; // 80 Mbps (= 10 MB/s) при >= 100 живых
-const FULL_AT = 100;      // число живых, на котором порог выходит на максимум
+const MIN_KEEP = 30;      // минимум оставляемых серверов
+const MAX_THRESHOLD = 15; // мягкий порог (15 Mbps) — отсечёт только реально тормозные <15 Mbps, не убивая Европу
+const FULL_AT = 100;
 
 function getMinMbps(aliveCount) {
    if (aliveCount <= MIN_KEEP) return 0;
@@ -182,7 +182,7 @@ async function main() {
    valid.sort((a, b) => b.dl - a.dl || a.delay - b.delay);
 
    const minMbps = getMinMbps(valid.length);
-   let kept = valid.filter((x) => x.dl >= minMbps);
+   let kept = valid.filter((x) => isLteRelay(x.link) || x.dl >= minMbps);
    if (kept.length < MIN_KEEP && valid.length > kept.length) {
       kept = valid.slice(0, Math.min(MIN_KEEP, valid.length));
    }
